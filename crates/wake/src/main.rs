@@ -8,7 +8,8 @@ use assets::Assets;
 use gpui::*;
 use gpui_component::Root;
 use workbench::{
-    PaletteDown, PaletteUp, RefreshSessions, ToggleSearch, Workbench, KEY_CONTEXT, PALETTE_CONTEXT,
+    CancelRename, PaletteDown, PaletteUp, RefreshSessions, ToggleSearch, Workbench, KEY_CONTEXT,
+    PALETTE_CONTEXT, RENAME_CONTEXT,
 };
 
 actions!(wake_app, [Quit, CloseWindow]);
@@ -34,6 +35,8 @@ fn main() {
             // ⌘K 面板:焦点在搜索输入框,↑↓ 冒泡到面板容器挪选中
             KeyBinding::new("up", PaletteUp, Some(PALETTE_CONTEXT)),
             KeyBinding::new("down", PaletteDown, Some(PALETTE_CONTEXT)),
+            // 标题改名:esc 取消并弃掉输入(回车/失焦才是提交)
+            KeyBinding::new("escape", CancelRename, Some(RENAME_CONTEXT)),
         ]);
         cx.set_menus(vec![
             Menu {

@@ -370,6 +370,19 @@ fn claude_parse_contract() {
     let s2 = adapter.parse_session(&untitled).expect("claude untitled parse");
     assert_eq!(s2.meta.title, UNTITLED);
     assert_eq!(s2.meta.message_count, 1);
+
+    // 当前 Claude Code 把会话名写成 ai-title/aiTitle(老形制是 custom-title)。
+    // 只认老形制的话,用户在 CLI 里看到的名字在 Wake 里完全不显示
+    let named = fs_ref(
+        AgentId::ClaudeCode,
+        &fixture("claude/projects/-Users-tester-Github-wakefx/bbbbbbbb-0000-4000-8000-00000000000b.jsonl"),
+        "bbbbbbbb-0000-4000-8000-00000000000b",
+    );
+    let s3 = adapter.parse_session(&named).expect("claude ai-title parse");
+    assert_eq!(s3.meta.title, "重写后的会话名", "标题应取最后一条 ai-title,压过首条用户消息");
+    // atis-latch/agent-name 是已知内部行,不该计 unknown;只有 wibble-unknown 算
+    assert_eq!(s3.unknown_line_count, 1);
+    assert_eq!(s3.meta.message_count, 2);
 }
 
 #[test]

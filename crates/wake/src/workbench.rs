@@ -47,9 +47,15 @@ use wake_core::watcher::{start_watcher, SessionWatcher};
 use crate::ui::*;
 use crate::format::{abs_date, display_file_path, fmt_tokens, one_line, relative_time};
 
-actions!(wake, [ToggleSearch, RefreshSessions, PaletteUp, PaletteDown]);
+actions!(
+    wake,
+    [ToggleSearch, RefreshSessions, PaletteUp, PaletteDown, CancelRename]
+);
 
 pub const KEY_CONTEXT: &str = "Workbench";
+/// 详情页标题重命名输入框的 key context(main.rs 的 esc 绑定挂这里)。
+/// 单独开一个 context:esc 只能取消改名,不该顺带关掉 ⌘K 面板或别的什么
+pub const RENAME_CONTEXT: &str = "WakeRename";
 /// ⌘K 面板容器的 key context(main.rs 的 ↑↓ 绑定与 dialog 元素共用)
 pub const PALETTE_CONTEXT: &str = "WakePalette";
 /// ⌘K 面板内容总高(输入行 + 结果列表 + footer);列表 flex_1 吃剩余空间
@@ -358,6 +364,17 @@ struct DetailState {
     expanded_rows: HashSet<usize>,
     /// 搜索跳转目标(FTS seq,契约=消息 seq);解析完成后滚到该消息并保持高亮
     jump_seq: Option<i64>,
+    /// 标题改名中的输入态;None = 非编辑态。Subscription 与 input 同生共死——
+    /// esc 取消时整个 RenameState 一起 drop,订阅没了,随之而来的 Blur 不会再触发提交
+    rename: Option<RenameState>,
+    /// 该会话是否已有覆盖标题(决定菜单里显不显示"恢复原标题")。
+    /// 开详情时查一次,改名/恢复时同步,不在渲染路径上查库
+    has_custom_title: bool,
+}
+
+struct RenameState {
+    input: Entity<InputState>,
+    _sub: Subscription,
 }
 
 // ---------------- Workbench ----------------
@@ -966,6 +983,8 @@ impl Workbench {
             msg_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(512.)),
             expanded_rows: HashSet::new(),
             jump_seq,
+            rename: None,
+            has_custom_title: self.store.custom_title(key).ok().flatten().is_some(),
         });
         // 搜索路径:中栏列表同步选中并滚到该会话。
         // 列表点击路径(jump=None)不走——List 点击自带选中,再滚会跳视口
@@ -1111,6 +1130,96 @@ impl Workbench {
             let _ = self.store.set_user_data(&detail.meta.key, None, Some(v));
             detail.meta.pinned = v;
             self.refresh(window, cx);
+        }
+    }
+
+    // ---------- 会话重命名 ----------
+
+    /// 双击标题或菜单进入改名。输入框预填当前展示的标题——用户改的是眼前看到
+    /// 的那个,不是底下那条会随重扫变化的解析标题
+    fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = self.detail.as_ref().filter(|d| d.rename.is_none()).map(|d| d.meta.title.clone())
+        else {
+            return;
+        };
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(current)
+                .placeholder("Session title")
+        });
+        let sub = cx.subscribe_in(&input, window, Self::on_rename_input_event);
+        input.update(cx, |st, cx| st.focus(window, cx));
+        if let Some(detail) = &mut self.detail {
+            detail.rename = Some(RenameState { input, _sub: sub });
+        }
+        cx.notify();
+    }
+
+    /// 回车/失焦提交。清空 = 恢复解析标题(与菜单里那条同一条路);
+    /// 没改动就直接退出编辑,免得一次无意的失焦白写一行 user_data
+    fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rename) = self.detail.as_mut().and_then(|d| d.rename.take()) else {
+            return;
+        };
+        let typed = rename.input.read(cx).value().trim().to_string();
+        let shown = self.detail.as_ref().map(|d| d.meta.title.clone()).unwrap_or_default();
+        if typed == shown {
+            self.focus_handle.focus(window);
+            cx.notify();
+            return;
+        }
+        self.apply_title((!typed.is_empty()).then_some(typed), window, cx);
+    }
+
+    fn cancel_rename(&mut self, _: &CancelRename, window: &mut Window, cx: &mut Context<Self>) {
+        // 顺序要紧:先 take 掉 RenameState(连订阅一起 drop),再移焦。反过来的话
+        // 移焦触发的 Blur 会打到还活着的订阅上,把本该丢弃的输入当成提交写进去
+        let was_editing = self
+            .detail
+            .as_mut()
+            .and_then(|d| d.rename.take())
+            .is_some();
+        if was_editing {
+            self.focus_handle.focus(window);
+            cx.notify();
+        }
+    }
+
+    /// 写覆盖标题;`None` = 恢复解析标题。只写 Wake 自己的库,agent 的会话文件
+    /// 始终只读。写完重查一次 meta:回落后的标题只有库里知道——内存里的
+    /// `meta.title` 已经是被覆盖过的值,减不回去
+    fn apply_title(&mut self, title: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        // 同 cancel_rename:先退出编辑态再移焦,免得 Blur 回头又提交一次
+        let Some(detail) = &mut self.detail else { return };
+        detail.rename = None;
+        let key = detail.meta.key.clone();
+        if let Err(e) = self.store.set_custom_title(&key, title.as_deref()) {
+            window.push_notification(Notification::error(format!("Rename failed: {e}")), cx);
+            return;
+        }
+        self.focus_handle.focus(window);
+        let fresh = self.store.get_session(&key).ok().flatten();
+        if let Some(detail) = &mut self.detail {
+            detail.has_custom_title = title.is_some();
+            if let Some(m) = fresh {
+                detail.meta = m;
+            }
+        }
+        // 中栏列表/侧栏计数跟着改名后的标题重排(与收藏/置顶同一条刷新路)
+        self.refresh(window, cx);
+    }
+
+    fn on_rename_input_event(
+        &mut self,
+        _input: &Entity<InputState>,
+        ev: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 回车提交;失焦同样提交——改完名点去别处不该把输入悄悄丢掉。
+        // 取消只有 esc 一条路,走 cancel_rename
+        if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+            self.commit_rename(window, cx);
         }
     }
 
@@ -1795,6 +1904,11 @@ impl Workbench {
         let export_entity = cx.entity();
         let reveal_entity = export_entity.clone();
         let delete_entity = export_entity.clone();
+        let rename_entity = export_entity.clone();
+        let reset_entity = export_entity.clone();
+        // 双击标题是隐藏交互,没有可发现性——菜单项负责让人知道有这功能。
+        // "恢复原标题"只在改过名时出现,没改过时它是条无意义的项
+        let has_custom_title = detail.has_custom_title;
         let more_menu = Button::new("more-actions")
             .ghost()
             .rounded(px(6.))
@@ -1803,7 +1917,30 @@ impl Workbench {
                 let export_entity = export_entity.clone();
                 let reveal_entity = reveal_entity.clone();
                 let delete_entity = delete_entity.clone();
+                let rename_entity = rename_entity.clone();
+                let reset_entity = reset_entity.clone();
                 menu.min_w(px(210.))
+                    .item(
+                        PopupMenuItem::new(" Rename\u{2026}")
+                            .icon(icon("icons/pencil.svg").with_size(px(15.)))
+                            .on_click(move |_, window, cx| {
+                                rename_entity.update(cx, |this, cx| {
+                                    this.start_rename(window, cx);
+                                });
+                            }),
+                    )
+                    .when(has_custom_title, |menu| {
+                        menu.item(
+                            PopupMenuItem::new(" Reset to Original Title")
+                                .icon(icon("icons/rotate-ccw.svg").with_size(px(15.)))
+                                .on_click(move |_, window, cx| {
+                                    reset_entity.update(cx, |this, cx| {
+                                        this.apply_title(None, window, cx);
+                                    });
+                                }),
+                        )
+                    })
+                    .separator()
                     .item(
                         PopupMenuItem::new(" Export as Markdown")
                             .icon(icon("icons/download.svg").with_size(px(15.)))
@@ -1883,15 +2020,37 @@ impl Workbench {
                         h_flex()
                             .justify_between()
                             .gap_5()
-                            .child(
-                                div()
+                            .child(match &detail.rename {
+                                // 编辑态:输入框顶掉标题原位。key_context 挂在容器上,
+                                // esc 只取消改名,不冒泡去关别的东西
+                                Some(rename) => div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .key_context(RENAME_CONTEXT)
+                                    .on_action(cx.listener(Self::cancel_rename))
+                                    .child(
+                                        Input::new(&rename.input)
+                                            .with_size(gpui_component::Size::Large),
+                                    )
+                                    .into_any_element(),
+                                // 展示态:双击进编辑。单击不接管——标题横跨整行,
+                                // 误触率太高;可发现性交给 ⋯ 菜单里的 Rename
+                                None => div()
+                                    .id("session-title")
                                     .flex_1()
                                     .min_w_0()
                                     .text_size(FONT_TITLE)
                                     .font_semibold()
                                     .truncate()
-                                    .child(meta.title.clone()),
-                            )
+                                    .cursor_text()
+                                    .child(meta.title.clone())
+                                    .on_click(cx.listener(|this, ev: &ClickEvent, window, cx| {
+                                        if ev.click_count() >= 2 {
+                                            this.start_rename(window, cx);
+                                        }
+                                    }))
+                                    .into_any_element(),
+                            })
                             .child(
                                 h_flex()
                                     .flex_shrink_0()
