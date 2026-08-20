@@ -21,9 +21,19 @@ pub struct GrokAdapter {
 impl GrokAdapter {
     pub fn new() -> Self {
         Self {
-            root: dirs::home_dir().unwrap_or_default().join(".grok").join("sessions"),
+            root: grok_home().join("sessions"),
         }
     }
+}
+
+/// Grok Build 的数据根目录。`GROK_HOME` 优先(非默认安装位置与测试都靠它),
+/// 缺省回落 `~/.grok`
+fn grok_home() -> PathBuf {
+    std::env::var("GROK_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".grok"))
 }
 
 /// summary.json 边车
@@ -326,6 +336,20 @@ impl AgentAdapter for GrokAdapter {
             .parent()
             .map(|d| vec![d.to_string_lossy().to_string()])
             .unwrap_or_else(|| vec![meta.file_path.clone()])
+    }
+
+    /// 快路径:summary.json 边车已含 cwd/标题/时间/分支/模型,列表渲染无需
+    /// 通读 updates.jsonl(流水可达数 MB)。message_count 留 0,全解析时由
+    /// 默认 merge_quick_meta 以 parsed 为准覆盖
+    fn quick_meta(&self, refs: &[SessionFileRef]) -> Option<HashMap<String, SessionMeta>> {
+        Some(
+            refs.iter()
+                .map(|r| {
+                    let side = read_summary(Path::new(&r.file_path));
+                    (r.file_path.clone(), build_meta(r, &side, &[]))
+                })
+                .collect(),
+        )
     }
 
     fn parse_session(&self, r: &SessionFileRef) -> Result<ParsedSession> {

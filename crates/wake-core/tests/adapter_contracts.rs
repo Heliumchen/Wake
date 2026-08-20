@@ -84,6 +84,9 @@ fn setup() -> &'static TestEnv {
         .expect("write kimi session_index");
 
         std::env::set_var("HOME", home.path());
+        // Grok 的数据根走 GROK_HOME 覆盖,直接指 fixture 树——detect/
+        // list_session_files 得以在真实目录结构上被测,不必往假 HOME 拷贝
+        std::env::set_var("GROK_HOME", fixture("grok"));
         TestEnv {
             copilot_db,
             opencode_db,
@@ -687,6 +690,15 @@ fn grok_parse_contract() {
     assert_eq!(r.native_id, "77777777-aaaa-bbbb-cccc-000000000007");
     assert!(adapter.file_ref(&path.with_file_name("chat_history.jsonl")).is_none());
 
+    // GROK_HOME 覆盖数据根(setup 已指向 fixture);列举只收会话目录下的
+    // updates.jsonl,summary.json 等边车不另开一条
+    assert!(adapter.detect(), "GROK_HOME 指向的 fixture 根应被 detect 认出");
+    let listed = adapter.list_session_files().expect("grok list");
+    assert_eq!(
+        listed.iter().map(|r| r.native_id.as_str()).collect::<Vec<_>>(),
+        vec!["77777777-aaaa-bbbb-cccc-000000000007"]
+    );
+
     let s = adapter.parse_session(&r).expect("grok parse_session");
     let t = adapter.parse_transcript(&r).expect("grok parse_transcript");
 
@@ -715,6 +727,19 @@ fn grok_parse_contract() {
     assert!(a.tool_calls[0].output.as_deref().unwrap_or_default().contains("found 2 matches"));
     assert!(!a.tool_calls[0].is_error);
     assert_eq!(s.units.iter().map(|u| u.seq).collect::<Vec<_>>(), vec![0, 1]);
+
+    // 快路径:只读 summary.json 边车即可出 meta,不通读 updates.jsonl。
+    // message_count 留 0,由默认 merge_quick_meta 以 parsed 为准补回
+    let quick = adapter.quick_meta(&listed).expect("grok quick_meta");
+    let q = quick.get(&r.file_path).expect("quick_meta 按 file_path 索引");
+    assert_eq!(q.key, "grok:77777777-aaaa-bbbb-cccc-000000000007");
+    assert_eq!(q.title, "Grok QR scan cleanup");
+    assert_eq!(q.project_path, "/Users/tester/Github/wakefx");
+    assert_eq!(q.model.as_deref(), Some("grok-composer-2.5-fast"));
+    assert_eq!(q.git_branch.as_deref(), Some("feat/qr"));
+    assert_eq!(q.created_at, ms("2026-08-06T11:00:00Z"));
+    assert_eq!(q.message_count, 0);
+    assert_eq!(adapter.merge_quick_meta(s.meta.clone(), q).message_count, 2);
 }
 
 #[test]

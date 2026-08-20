@@ -87,7 +87,7 @@ fn resume_args(agent: AgentId, id: &str) -> Option<(Vec<String>, bool)> {
         // 参数形制与 kooky 的 resume 集成一致(空格/等号是各家 CLI 实测约束)
         AgentId::Pi => Some((vec!["--session".into(), id.into()], false)),
         AgentId::Omp => Some((vec!["--resume".into(), id.into()], false)),
-        AgentId::Grok => Some((vec!["--resume".into(), id.into()], false)),
+        AgentId::Grok => Some((vec!["--resume".into(), id.into()], true)),
         AgentId::Kimi => Some((vec!["--session".into(), id.into()], false)),
         AgentId::Antigravity => Some((vec![format!("--conversation={id}")], false)),
         _ => None,

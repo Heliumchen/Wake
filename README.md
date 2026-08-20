@@ -9,7 +9,7 @@
 
 A native macOS app that gathers every coding-agent session on your machine into one place — browse, full-text search, and resume any conversation in seconds. Built with **Rust + GPUI** (gpui 0.2 + gpui-component 0.5).
 
-Your agent history is scattered across `~/.claude`, `~/.codex`, and five other private directories. Wake reads them all, read-only, and gives you one fast window into it. Everything stays local: no network requests, ever.
+Your agent history is scattered across `~/.claude`, `~/.codex`, and six other private directories. Wake reads them all, read-only, and gives you one fast window into it. Everything stays local: no network requests, ever.
 
 ![Wake — sessions list and transcript view](imgs/screenshot-1.webp)
 
@@ -37,7 +37,7 @@ Your agent history is scattered across `~/.claude`, `~/.codex`, and five other p
 | Gemini CLI | `~/.gemini/tmp/**/chats` | — | — |
 | Pi | `~/.pi/agent/sessions/**/*.jsonl` | ✅ | — |
 | Oh My Pi | `~/.omp/agent/sessions/**/*.jsonl` | ✅ | — |
-| Grok Build | `~/.grok/sessions/**/updates.jsonl` | ✅ | — |
+| Grok Build | `~/.grok/sessions/**/updates.jsonl` (+ `summary.json`; `GROK_HOME` override) | ✅ | — |
 | Kimi Code | `~/.kimi-code/sessions/**/wire.jsonl` | — | — |
 | Antigravity CLI | `~/.gemini/antigravity-cli/conversation_summaries.db` (metadata only — transcripts are encrypted) | — | — |
 

@@ -26,3 +26,6 @@ AuthKey_*.p8
 *.mobileprovision
 .env
 .env.*
+
+# Python 字节码缓存(scripts/ 下的 demo 生成器)
+__pycache__/
