@@ -20,6 +20,10 @@ const KNOWN_SKIP_TYPES: &[&str] = &[
     "frame-link",
     "attachment",
     "summary",
+    // 内部状态行,空载荷
+    "atis-latch",
+    // 恒等于同文件的 ai-title,取标题只认后者一处
+    "agent-name",
 ];
 
 pub struct ClaudeAdapter {
@@ -101,7 +105,10 @@ fn parse_claude_jsonl(path: &Path, include_sidechain: bool) -> Result<ParseResul
     let mut messages: Vec<TranscriptMessage> = Vec::new();
     // tool_use id → (消息占位:回填时按 id 在已 flush 消息与 pending 中查)
     let mut tool_index: HashMap<String, (usize, usize)> = HashMap::new();
+    // 会话名有两种落盘形制:老的 custom-title/customTitle,与当前 Claude Code
+    // 写的 ai-title/aiTitle(自动命名与 /rename 都落这里)。显式命名优先
     let mut custom_title = String::new();
+    let mut ai_title = String::new();
     let mut fallback_title = String::new();
     let mut cwd = String::new();
     let mut git_branch: Option<String> = None;
@@ -132,10 +139,16 @@ fn parse_claude_jsonl(path: &Path, include_sidechain: bool) -> Result<ParseResul
         };
         let typ = row.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
-        if typ == "custom-title" {
-            if let Some(t) = row.get("customTitle").and_then(|v| v.as_str()) {
+        // 标题会随对话演进被反复重写,取最后一条
+        if let Some(slot) = match typ {
+            "custom-title" => Some((&mut custom_title, "customTitle")),
+            "ai-title" => Some((&mut ai_title, "aiTitle")),
+            _ => None,
+        } {
+            let (dst, field) = slot;
+            if let Some(t) = row.get(field).and_then(|v| v.as_str()) {
                 if !t.trim().is_empty() {
-                    custom_title = t.trim().to_string();
+                    *dst = t.trim().to_string();
                 }
             }
             continue;
@@ -340,6 +353,8 @@ fn parse_claude_jsonl(path: &Path, include_sidechain: bool) -> Result<ParseResul
     Ok(ParseResult {
         title: if !custom_title.is_empty() {
             custom_title
+        } else if !ai_title.is_empty() {
+            ai_title
         } else if !fallback_title.is_empty() {
             fallback_title
         } else {

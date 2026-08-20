@@ -1,0 +1,7 @@
+{"parentUuid":null,"isSidechain":false,"userType":"external","cwd":"/Users/tester/Github/wakefx","sessionId":"bbbbbbbb-0000-4000-8000-00000000000b","type":"user","message":{"role":"user","content":"这句本该被拿去当标题"},"uuid":"u-2001","timestamp":"2026-08-07T09:00:00.000Z"}
+{"type":"ai-title","aiTitle":"第一版自动标题","sessionId":"bbbbbbbb-0000-4000-8000-00000000000b"}
+{"parentUuid":"u-2001","isSidechain":false,"cwd":"/Users/tester/Github/wakefx","sessionId":"bbbbbbbb-0000-4000-8000-00000000000b","type":"assistant","message":{"id":"msg_20","type":"message","role":"assistant","model":"claude-opus-4-1","content":[{"type":"text","text":"知道了。"}]},"uuid":"a-2001","timestamp":"2026-08-07T09:00:06.000Z"}
+{"type":"atis-latch","atis":"","sessionId":"bbbbbbbb-0000-4000-8000-00000000000b"}
+{"type":"agent-name","agentName":"重写后的会话名","sessionId":"bbbbbbbb-0000-4000-8000-00000000000b"}
+{"type":"ai-title","aiTitle":"重写后的会话名","sessionId":"bbbbbbbb-0000-4000-8000-00000000000b"}
+{"type":"wibble-unknown","sessionId":"bbbbbbbb-0000-4000-8000-00000000000b"}
