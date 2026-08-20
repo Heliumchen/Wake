@@ -137,18 +137,7 @@ impl Store {
         let mut conn = self.write.lock().unwrap();
         let tx = conn.transaction()?;
         {
-            // FTS external content 需要显式 delete 旧行
-            let mut sel = tx.prepare_cached("SELECT id, text FROM messages WHERE session_key = ?1")?;
-            let rows: Vec<(i64, String)> = sel
-                .query_map(params![meta.key], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            let mut fts_del =
-                tx.prepare_cached("INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', ?1, ?2)")?;
-            for (id, text) in rows {
-                fts_del.execute(params![id, text])?;
-            }
-            tx.execute("DELETE FROM messages WHERE session_key = ?1", params![meta.key])?;
-
+            purge_messages(&tx, &meta.key)?;
             upsert_session(&tx, meta, file_mtime)?;
 
             let mut ins_msg = tx.prepare_cached(
@@ -190,16 +179,7 @@ impl Store {
             let file_path: Option<String> = tx
                 .query_row("SELECT file_path FROM sessions WHERE key = ?1", params![key], |r| r.get(0))
                 .optional()?;
-            let mut sel = tx.prepare_cached("SELECT id, text FROM messages WHERE session_key = ?1")?;
-            let rows: Vec<(i64, String)> = sel
-                .query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            let mut fts_del =
-                tx.prepare_cached("INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', ?1, ?2)")?;
-            for (id, text) in rows {
-                fts_del.execute(params![id, text])?;
-            }
-            tx.execute("DELETE FROM messages WHERE session_key = ?1", params![key])?;
+            purge_messages(&tx, key)?;
             tx.execute("DELETE FROM sessions WHERE key = ?1", params![key])?;
             if tombstone {
                 if let Some(fp) = file_path {
@@ -283,11 +263,20 @@ impl Store {
 
     // ---------- 读路径(UI 查询) ----------
 
-    pub fn known_files(&self) -> Result<HashMap<String, (i64, i64, String)>> {
+    pub fn known_files(&self) -> Result<HashMap<String, KnownFile>> {
         let conn = self.read.lock().unwrap();
-        let mut stmt = conn.prepare_cached("SELECT file_path, file_mtime, file_size, key FROM sessions")?;
+        let mut stmt = conn
+            .prepare_cached("SELECT file_path, file_mtime, file_size, key, agent_id FROM sessions")?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
+            Ok((
+                r.get::<_, String>(0)?,
+                KnownFile {
+                    mtime: r.get(1)?,
+                    size: r.get(2)?,
+                    key: r.get(3)?,
+                    agent: r.get(4)?,
+                },
+            ))
         })?;
         let mut map = HashMap::new();
         for row in rows {
@@ -594,7 +583,59 @@ fn row_to_meta(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionMeta> {
     })
 }
 
+/// 清掉一个会话的消息行。`messages_fts` 是 external content 表,删 `messages`
+/// 之前必须先显式给 FTS 发 'delete',否则索引里留下查得到却点不开的悬空行。
+/// `known_files` 的一行:磁盘指纹 + 当前归属。agent 必须带上——会话换 adapter
+/// 归属时文件本身一个字节没动,只比 mtime/size 会永远跳过它,库里那行就成了
+/// 既刷不掉又点不开的僵尸
+pub struct KnownFile {
+    pub mtime: i64,
+    pub size: i64,
+    pub key: String,
+    pub agent: String,
+}
+
+fn purge_messages(tx: &rusqlite::Transaction<'_>, key: &str) -> Result<()> {
+    let rows: Vec<(i64, String)> = {
+        let mut sel = tx.prepare_cached("SELECT id, text FROM messages WHERE session_key = ?1")?;
+        let it = sel.query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        it.collect::<rusqlite::Result<_>>()?
+    };
+    {
+        let mut fts_del = tx
+            .prepare_cached("INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', ?1, ?2)")?;
+        for (id, text) in rows {
+            fts_del.execute(params![id, text])?;
+        }
+    }
+    tx.execute("DELETE FROM messages WHERE session_key = ?1", params![key])?;
+    Ok(())
+}
+
 fn upsert_session(tx: &rusqlite::Transaction<'_>, m: &SessionMeta, file_mtime: i64) -> Result<()> {
+    // `sessions.file_path` 是 UNIQUE,而下面的 upsert 只认 key 冲突。同一个文件
+    // 换了 key(adapter 改了 key 形制,或会话被重新归属到另一家 agent)时,插入会
+    // 撞上 file_path 唯一索引 —— 表现是 "Refresh failed: UNIQUE constraint",
+    // 而且整个扫描事务回滚,那一轮的新数据一条都进不来。先腾掉旧行。
+    let stale: Vec<String> = {
+        let mut sel =
+            tx.prepare_cached("SELECT key FROM sessions WHERE file_path = ?1 AND key <> ?2")?;
+        let it = sel.query_map(params![m.file_path, m.key], |r| r.get(0))?;
+        it.collect::<rusqlite::Result<_>>()?
+    };
+    for old in &stale {
+        // 换 key 是 Wake 内部的事,用户不该因此丢掉自己标的收藏/置顶/改名。
+        // OR IGNORE:新 key 上已有记录时以新的为准,不覆盖
+        tx.execute(
+            "INSERT OR IGNORE INTO user_data(session_key, favorite, pinned, custom_title, updated_at)
+             SELECT ?2, favorite, pinned, custom_title, updated_at
+             FROM user_data WHERE session_key = ?1",
+            params![old, m.key],
+        )?;
+        tx.execute("DELETE FROM user_data WHERE session_key = ?1", params![old])?;
+        purge_messages(tx, old)?;
+        tx.execute("DELETE FROM sessions WHERE key = ?1", params![old])?;
+    }
     tx.execute(
         "INSERT INTO sessions(key, agent_id, native_id, title, project_path, project_name,
            git_branch, created_at, updated_at, message_count, tokens_used, model, source,

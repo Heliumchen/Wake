@@ -80,6 +80,13 @@ fn run_scan_inner(
     progress: &mut ScanProgress,
 ) -> Result<()> {
     let known = store.known_files()?;
+    // 是否需要重解析。除了磁盘指纹,还要看归属:同一个文件换了 adapter(某家
+    // 改了 key 形制,或会话被重新认领)时 mtime/size 一个字节没变,只比指纹会
+    // 永远跳过它,库里那行就一直是别家 agent 的僵尸行
+    let needs_parse = |r: &SessionFileRef| match known.get(&r.file_path) {
+        None => true,
+        Some(k) => k.mtime != r.mtime_ms || k.size != r.size || k.agent != r.agent.as_str(),
+    };
     let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
     struct WorkItem<'a> {
         adapter: &'a dyn AgentAdapter,
@@ -105,11 +112,7 @@ fn run_scan_inner(
                 .iter()
                 .filter_map(|r| {
                     let meta = map.get(&r.file_path)?;
-                    let changed = match known.get(&r.file_path) {
-                        None => true,
-                        Some((mtime, size, _)) => *mtime != r.mtime_ms || *size != r.size,
-                    };
-                    if changed || full {
+                    if needs_parse(r) || full {
                         // fileMtime=0 → 后续全量解析仍会执行
                         Some((meta.clone(), 0))
                     } else {
@@ -124,11 +127,7 @@ fn run_scan_inner(
         }
 
         for r in refs {
-            let changed = match known.get(&r.file_path) {
-                None => true,
-                Some((mtime, size, _)) => *mtime != r.mtime_ms || *size != r.size,
-            };
-            if full || changed {
+            if full || needs_parse(&r) {
                 let quick = quick_map.as_ref().and_then(|m| m.get(&r.file_path).cloned());
                 queue.push(WorkItem {
                     adapter: adapter.as_ref(),
@@ -140,9 +139,9 @@ fn run_scan_inner(
     }
 
     // 删除检测:库里有但磁盘没了
-    for (path, (_, _, key)) in &known {
+    for (path, k) in &known {
         if !seen_paths.contains(path) {
-            let _ = store.remove_session(key, false);
+            let _ = store.remove_session(&k.key, false);
         }
     }
 

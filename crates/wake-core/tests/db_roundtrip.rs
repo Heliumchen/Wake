@@ -248,3 +248,42 @@ fn opening_a_pre_rename_db_migrates_and_keeps_user_data() {
         Some("升级后改的名")
     );
 }
+
+/// 同一个会话文件换了 key(adapter 改了 key 形制,或会话被重新归属到另一家
+/// agent)。`sessions.file_path` 是 UNIQUE 而 upsert 只认 key 冲突——不清旧行
+/// 的话整个扫描事务会以 UNIQUE constraint 失败,那一轮新数据一条都进不来。
+#[test]
+fn rekeying_the_same_file_replaces_the_old_row_and_carries_user_data() {
+    let (_dir, store) = temp_store();
+    let mut old = meta("grok-build:abc", "Grok 会话");
+    old.file_path = "/Users/t/.grok/sessions/enc/abc/updates.jsonl".into();
+    store
+        .write_session(&old, old.updated_at, &[unit(0, Role::User, "二维码扫描组件")])
+        .unwrap();
+    store.set_user_data("grok-build:abc", Some(true), Some(true)).unwrap();
+    store.set_custom_title("grok-build:abc", Some("我改的名字")).unwrap();
+
+    // 同一个文件,新 adapter 给出的新 key
+    let mut new = old.clone();
+    new.key = "grok:abc".into();
+    new.agent = AgentId::Codex; // 归属换家也是同一条路径
+    store
+        .write_session(&new, new.updated_at, &[unit(0, Role::User, "二维码扫描组件")])
+        .expect("换 key 写入不该因 UNIQUE(file_path) 失败");
+
+    assert!(store.get_session("grok-build:abc").unwrap().is_none(), "旧行没被腾掉");
+    let got = store.get_session("grok:abc").unwrap().unwrap();
+    assert!(got.favorite && got.pinned, "换 key 把收藏/置顶弄丢了");
+    assert_eq!(got.title, "我改的名字", "换 key 把改名弄丢了");
+
+    // 旧 key 的消息与 FTS 行一并清掉,搜索不该返回两条
+    let (hits, _) = store.search("二维码", &[], None, 10).unwrap();
+    assert_eq!(hits.len(), 1, "旧 key 的 FTS 行残留 = 搜索出重复/悬空结果");
+    assert_eq!(hits[0].session.key, "grok:abc");
+
+    // known_files 报的是新归属,增量扫描才不会把它当成没变过
+    let known = store.known_files().unwrap();
+    let k = known.get(&new.file_path).expect("known_files 少了这个文件");
+    assert_eq!(k.key, "grok:abc");
+    assert_eq!(k.agent, "codex");
+}
