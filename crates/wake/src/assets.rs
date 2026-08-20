@@ -81,6 +81,8 @@ icons!(
     "circle-x",
     "file-text",
     "more-horizontal",
+    "pencil",
+    "rotate-ccw",
 );
 
 impl AssetSource for Assets {

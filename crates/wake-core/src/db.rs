@@ -49,10 +49,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 );
 
 CREATE TABLE IF NOT EXISTS user_data (
-  session_key TEXT PRIMARY KEY,
-  favorite    INTEGER DEFAULT 0,
-  pinned      INTEGER DEFAULT 0,
-  updated_at  INTEGER
+  session_key  TEXT PRIMARY KEY,
+  favorite     INTEGER DEFAULT 0,
+  pinned       INTEGER DEFAULT 0,
+  custom_title TEXT,
+  updated_at   INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS tombstones (
@@ -71,7 +72,22 @@ fn open_conn(path: &Path) -> Result<Connection> {
     conn.busy_timeout(std::time::Duration::from_millis(3000))?;
     conn.execute_batch(DDL)
         .context("failed to initialize SQLite schema")?;
+    migrate(&conn)?;
     Ok(conn)
+}
+
+/// DDL 全是 `CREATE TABLE IF NOT EXISTS`——对已存在的库是空操作,新增列只能靠
+/// 显式 ALTER。加列前先探 `table_info`:重复 ALTER 会报错,而这函数每次开库都跑。
+fn migrate(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(user_data)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !cols.iter().any(|c| c == "custom_title") {
+        conn.execute_batch("ALTER TABLE user_data ADD COLUMN custom_title TEXT")
+            .context("failed to add user_data.custom_title")?;
+    }
+    Ok(())
 }
 
 /// 打开索引库;打不开就把它连同 WAL/SHM 一起挪到 `.corrupt` 旁路再建一个空的。
@@ -228,6 +244,35 @@ impl Store {
         Ok(())
     }
 
+    /// 会话重命名。`Some(t)` 存覆盖标题,`None`(或空串)清除 = 回落解析标题。
+    /// 只写 Wake 自己的库——agent 数据目录始终只读,改名不污染对方的会话文件。
+    pub fn set_custom_title(&self, key: &str, title: Option<&str>) -> Result<()> {
+        let title = title.map(str::trim).filter(|t| !t.is_empty());
+        let conn = self.write.lock().unwrap();
+        conn.execute(
+            "INSERT INTO user_data(session_key, favorite, pinned, custom_title, updated_at)
+             VALUES (?1, 0, 0, ?2, ?3)
+             ON CONFLICT(session_key) DO UPDATE SET
+               custom_title = ?2,
+               updated_at = excluded.updated_at",
+            params![key, title, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// 该会话当前的覆盖标题;`None` = 没改过名(展示的是解析标题)
+    pub fn custom_title(&self, key: &str) -> Result<Option<String>> {
+        let conn = self.read.lock().unwrap();
+        let v: Option<Option<String>> = conn
+            .query_row(
+                "SELECT custom_title FROM user_data WHERE session_key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v.flatten().filter(|t| !t.is_empty()))
+    }
+
     pub fn rebuild_all(&self) -> Result<()> {
         let conn = self.write.lock().unwrap();
         conn.execute_batch(
@@ -286,7 +331,11 @@ impl Store {
             wheres.push("s.archived = 0".into());
         }
         if let Some(q) = f.title_query.as_deref().filter(|q| !q.trim().is_empty()) {
-            wheres.push("(s.title LIKE ? ESCAPE '\\' OR s.project_name LIKE ? ESCAPE '\\')".into());
+            wheres.push(
+                "(COALESCE(NULLIF(u.custom_title, ''), s.title) LIKE ? ESCAPE '\\'
+                  OR s.project_name LIKE ? ESCAPE '\\')"
+                    .into(),
+            );
             let like = format!("%{}%", escape_like(q.trim()));
             args.push(Box::new(like.clone()));
             args.push(Box::new(like));
@@ -514,7 +563,10 @@ impl Store {
     }
 }
 
-const SESSION_COLS: &str = "s.key, s.agent_id, s.native_id, s.title, s.project_path, s.project_name,
+/// `s.title` 是解析出来的标题,重扫会刷新;`u.custom_title` 是用户改的名,存活于
+/// 索引重建。NULLIF 让空串等同未设置——重命名清空 = 回落原标题,不是显示空白。
+const SESSION_COLS: &str = "s.key, s.agent_id, s.native_id,
+    COALESCE(NULLIF(u.custom_title, ''), s.title), s.project_path, s.project_name,
     s.git_branch, s.created_at, s.updated_at, s.message_count, s.tokens_used, s.model, s.source,
     s.archived, s.file_path, s.file_size, COALESCE(u.favorite,0), COALESCE(u.pinned,0)";
 
